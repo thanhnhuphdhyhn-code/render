@@ -1,0 +1,176 @@
+# Đặt file này ở: .github/workflows/render.yml
+# Render video Remotion song song: chia khung hình thành nhiều đoạn, mỗi đoạn một máy, rồi ghép + gắn âm thanh.
+# Chạy: tab Actions -> "Render video" -> Run workflow.
+name: Render video
+
+on:
+  workflow_dispatch:
+    inputs:
+      video:
+        description: "Thư mục video trong src/videos"
+        default: "05_in_this_town"
+      size:
+        description: "preview = 540x960 (nhanh), full = 1080x1920"
+        type: choice
+        options: [preview, full]
+        default: preview
+      chunk_frames:
+        description: "Số khung hình mỗi máy (nhỏ = nhiều máy chạy cùng lúc, tối đa 20 máy đồng thời ở gói free)"
+        default: "60"
+      concurrency:
+        description: "Số tab Chrome mỗi máy (hạ về 1 nếu ra màn màu trơn)"
+        default: "2"
+      look:
+        description: "REMOTION_LOOK: lite hoặc full"
+        default: "lite"
+      run_gates:
+        description: "Chạy kiểm tra gates (chỉ cảnh báo, không chặn)"
+        type: boolean
+        default: false
+
+env:
+  VIDEO: ${{ inputs.video }}
+  REMOTION_LOOK: ${{ inputs.look }}
+  FPS: "30"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      chunks: ${{ steps.plan.outputs.chunks }}
+      total: ${{ steps.plan.outputs.total }}
+      dir: ${{ steps.p.outputs.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tìm project (hỗ trợ project.zip hoặc thư mục)
+        id: p
+        run: |
+          if [ -f project.zip ]; then unzip -q -o project.zip -d _project; fi
+          PKG=$(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' -exec grep -l '"remotion"' {} + | head -1)
+          [ -n "$PKG" ] || { echo "Không thấy project Remotion (package.json có remotion)"; exit 1; }
+          echo "dir=$(dirname "$PKG")" >> "$GITHUB_OUTPUT"
+      - name: Tính tổng số khung hình và chia đoạn
+        id: plan
+        working-directory: ${{ steps.p.outputs.dir }}
+        run: |
+          node -e '
+            const fs=require("fs");
+            const s=fs.readFileSync(`src/videos/${process.env.VIDEO}/timeline.ts`,"utf8");
+            const m=s.match(/VOICE_END\s*=\s*([0-9.]+)/);
+            if(!m) throw new Error("Không đọc được VOICE_END trong timeline.ts");
+            const total=Math.ceil(parseFloat(m[1])*Number(process.env.FPS));
+            const n=Math.max(1,parseInt("${{ inputs.chunk_frames }}"));
+            const chunks=[];
+            for(let s0=0,i=0;s0<total;s0+=n,i++) chunks.push({i:String(i).padStart(3,"0"),s:s0,e:Math.min(s0+n,total)-1});
+            fs.appendFileSync(process.env.GITHUB_OUTPUT,`total=${total}\nchunks=${JSON.stringify(chunks)}\n`);
+            console.log("total frames",total,"chunks",chunks.length);
+          '
+      - name: Gates (chỉ cảnh báo)
+        if: ${{ inputs.run_gates }}
+        working-directory: ${{ steps.p.outputs.dir }}
+        continue-on-error: true
+        run: |
+          npm ci --no-audit --no-fund
+          npx tsx --tsconfig "src/videos/$VIDEO/tsconfig.json" src/engine/check/gates.ts
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJSON(needs.plan.outputs.chunks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Giải nén project.zip (nếu có)
+        run: if [ -f project.zip ]; then unzip -q -o project.zip -d _project; fi
+      - name: Cài thư viện hệ thống cho Chrome
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libnss3 libdbus-1-3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 libcairo2
+      - name: Cài npm + Chrome của Remotion
+        working-directory: ${{ needs.plan.outputs.dir }}
+        run: |
+          npm ci --no-audit --no-fund
+          npx remotion browser ensure
+      - name: Render khung ${{ matrix.chunk.s }}-${{ matrix.chunk.e }}
+        working-directory: ${{ needs.plan.outputs.dir }}
+        run: |
+          COMP=$([ "${{ inputs.size }}" = "full" ] && echo Video || echo Preview)
+          mkdir -p out
+          npx remotion render src/index.ts "$COMP" "out/chunk_${{ matrix.chunk.i }}.mp4" \
+            --codec h264 --crf 18 --muted \
+            --frames=${{ matrix.chunk.s }}-${{ matrix.chunk.e }} \
+            --concurrency=${{ inputs.concurrency }} --gl=swangle --timeout=240000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk.i }}
+          path: ${{ needs.plan.outputs.dir }}/out/chunk_${{ matrix.chunk.i }}.mp4
+          retention-days: 7
+
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Giải nén project.zip (nếu có) và cài ffmpeg
+        run: |
+          if [ -f project.zip ]; then unzip -q -o project.zip -d _project; fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Ghép đoạn + gắn âm thanh
+        env:
+          PROJ: ${{ needs.plan.outputs.dir }}
+          TOTAL: ${{ needs.plan.outputs.total }}
+          SIZE: ${{ inputs.size }}
+        run: |
+          set -e
+          V=$(cat "$PROJ/src/videos/$VIDEO/VERSION" 2>/dev/null || echo v1)
+          OUT="${VIDEO}_${V}_$([ "$SIZE" = full ] && echo full || echo preview).mp4"
+          mkdir -p final
+          # 1) nối các đoạn hình (không mã hóa lại)
+          for f in $(ls chunks/chunk_*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
+          ffmpeg -y -loglevel error -f concat -safe 0 -i list.txt -c copy video_only.mp4
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 video_only.mp4)
+          echo "frames: $N / $TOTAL"
+          if [ "$N" != "$TOTAL" ]; then
+            echo "Số khung lệch -> mã hóa lại để ghép chuẩn"
+            ffmpeg -y -loglevel error -f concat -safe 0 -i list.txt -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p video_only.mp4
+          fi
+          # 2) âm thanh: đọc AUDIO (voice, bed) trong set.tsx của video
+          cd "$PROJ"
+          node -e '
+            const t=require("fs").readFileSync(`src/videos/${process.env.VIDEO}/set.tsx`,"utf8");
+            const a=t.match(/AUDIO[^=]*=\s*\{\s*voice:\s*(?:[\x27"]([^\x27"]*)[\x27"]|null)\s*,\s*bed:\s*(?:[\x27"]([^\x27"]*)[\x27"]|null)/);
+            console.log([a&&a[1],a&&a[2]].filter(Boolean).map(f=>"public/"+f).join("\n"));
+          ' > "$OLDPWD/audio_files.txt"
+          cd "$OLDPWD"
+          D=$(awk -v n="$TOTAL" -v f="$FPS" 'BEGIN{printf "%.3f", n/f}')
+          mapfile -t A < audio_files.txt
+          if [ "${#A[@]}" -eq 0 ]; then
+            cp video_only.mp4 "final/$OUT"
+          elif [ "${#A[@]}" -eq 1 ]; then
+            ffmpeg -y -loglevel error -i video_only.mp4 -i "$PROJ/${A[0]}" -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -t "$D" -movflags +faststart "final/$OUT"
+          else
+            ffmpeg -y -loglevel error -i video_only.mp4 -i "$PROJ/${A[0]}" -i "$PROJ/${A[1]}" \
+              -filter_complex "[1:a][2:a]amix=inputs=2:normalize=0:duration=longest[a]" \
+              -map 0:v -map "[a]" -c:v copy -c:a aac -b:a 192k -t "$D" -movflags +faststart "final/$OUT"
+          fi
+          ls -lh final
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-final
+          path: final/*.mp4
+          retention-days: 30
